@@ -29,19 +29,19 @@ MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
 
 def generate_script():
     prompt = """
-    اكتب سكريبت لفيديو قصير (YouTube Short) مدته حوالي 30 ثانية باللغة العربية الفصحى البسيطة والمشوقة عن معلومة نفسية أو حقيقة علمية مذهلة.
+    اكتب سكريبت لفيديو قصير (YouTube Short) مدته حوالي 45 ثانية باللغة العربية الفصحى البسيطة والمشوقة عن معلومة نفسية أو حقيقة علمية مذهلة.
     يجب أن يكون الرد بصيغة JSON فقط ويحتوي على الحقول التالية:
     {
         "title": "عنوان جذاب مع هاشتاق #Shorts",
         "description": "وصف قصير للفيديو مع هاشتاقات مناسبة",
         "scenes": [
             {
-                "narration": "الجملة التي سيقرأها المعلق الصوتي في هذا المشهد (قصيرة ومباشرة)",
+                "narration": "الجملة التي سيقرأها المعلق الصوتي في هذا المشهد (من 15 إلى 20 كلمة تقريباً، جملتان قصيرتان ومباشرتان)",
                 "search_query": "كلمة واحدة باللغة الإنجليزية فقط للبحث عن فيديو خلفية مناسب للمشهد (مثل: forest أو brain أو space أو ocean)"
             }
         ]
     }
-    اجعل عدد المشاهد 4 مشاهد فقط.
+    اجعل عدد المشاهد 6 مشاهد فقط، وكلمة البحث مختلفة في كل مشهد.
     """
     last_error = None
     for model in MODELS:
@@ -148,10 +148,12 @@ async def main():
             "ffmpeg", "-y",
             "-stream_loop", "-1", "-i", raw_video,
             "-i", audio_file,
+            "-map", "0:v:0", "-map", "1:a:0",
             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
             "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
             "-t", str(duration), "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "96k", "-shortest", clip_file
+            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
+            "-shortest", clip_file
         ]
         subprocess.run(ffmpeg_cmd, check=True)
         scene_clips.append(clip_file)
