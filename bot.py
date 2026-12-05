@@ -1,17 +1,31 @@
 import os
 import json
+import time
 import asyncio
 import subprocess
 import requests
 import edge_tts
 from google import genai
 from google.genai import types
+from google.genai import errors
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY")
 MAKE_WEBHOOK_URL = os.environ.get("MAKE_WEBHOOK_URL")
 
+for name, value in [
+    ("GEMINI_API_KEY", GEMINI_API_KEY),
+    ("PIXABAY_API_KEY", PIXABAY_API_KEY),
+    ("MAKE_WEBHOOK_URL", MAKE_WEBHOOK_URL),
+]:
+    if not value:
+        raise RuntimeError(f"المتغير {name} غير موجود في الـ Secrets")
+
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+# النموذج الأول هو الأساسي، والثاني احتياطي إذا استمر الفشل
+MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+
 
 def generate_script():
     prompt = """
@@ -29,20 +43,42 @@ def generate_script():
     }
     اجعل عدد المشاهد 4 مشاهد فقط.
     """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-        ),
-    )
-    clean_text = response.text.strip().removeprefix("```json").removesuffix("```").strip()
-    return json.loads(clean_text)
+    last_error = None
+    for model in MODELS:
+        for attempt in range(4):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                clean_text = (
+                    response.text.strip()
+                    .removeprefix("```json")
+                    .removesuffix("```")
+                    .strip()
+                )
+                data = json.loads(clean_text)
+                if isinstance(data, list) and data:
+                    data = data[0]
+                if not isinstance(data, dict) or not data.get("scenes"):
+                    raise ValueError("رد Gemini لا يحتوي على scenes")
+                return data
+            except (errors.ServerError, errors.ClientError, ValueError, json.JSONDecodeError) as e:
+                last_error = e
+                wait = 10 * (attempt + 1)  # 10، 20، 30، 40 ثانية
+                print(f"{model}: خطأ ({e})، إعادة المحاولة بعد {wait} ثانية...")
+                time.sleep(wait)
+    raise last_error
+
 
 async def generate_audio(text, output_file):
     voice = "ar-SA-HamedNeural"
     communicate = edge_tts.Communicate(text, voice, rate="+5%")
     await communicate.save(output_file)
+
 
 def download_pixabay_video(query, output_file):
     base_url = "https://pixabay.com" + "/api/videos/"
@@ -54,54 +90,68 @@ def download_pixabay_video(query, output_file):
     res = requests.get(base_url, params=params, timeout=30)
     res.raise_for_status()
     hits = res.json().get("hits", [])
-    
+
     if not hits:
         params["q"] = "nature"
         res = requests.get(base_url, params=params, timeout=30)
         res.raise_for_status()
         hits = res.json().get("hits", [])
 
+    if not hits:
+        raise RuntimeError(f"لا توجد نتائج في Pixabay للكلمة: {query}")
+
     videos = hits[0]["videos"]
-    video_info = videos.get("medium") or videos.get("large") or videos.get("small")
-    video_url = video_info["url"]
-    
+    # نختار أصغر حجم مناسب لنحافظ على حجم الملف النهائي صغيراً
+    video_url = next(
+        (videos[k]["url"] for k in ("small", "medium", "tiny", "large")
+         if videos.get(k) and videos[k].get("url")),
+        None,
+    )
+    if not video_url:
+        raise RuntimeError(f"لا يوجد رابط فيديو صالح للكلمة: {query}")
+
     vid_data = requests.get(video_url, timeout=60)
     vid_data.raise_for_status()
     with open(output_file, "wb") as f:
         f.write(vid_data.content)
+
 
 def get_audio_duration(audio_file):
     cmd = [
         "ffprobe", "-v", "error", "-show_entries",
         "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_file
     ]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return float(result.stdout)
+    result = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True
+    )
+    return float(result.stdout.strip())
+
 
 async def main():
     print("1. جاري كتابة السكريبت...")
     data = generate_script()
-    
+
     scene_clips = []
-    
+
     for i, scene in enumerate(data["scenes"]):
         print(f"2. معالجة المشهد {i+1}: {scene['search_query']}...")
         audio_file = f"audio_{i}.mp3"
         raw_video = f"raw_{i}.mp4"
         clip_file = f"clip_{i}.mp4"
-        
+
         await generate_audio(scene["narration"], audio_file)
         download_pixabay_video(scene["search_query"], raw_video)
-        
+
         duration = get_audio_duration(audio_file)
-        
+
         ffmpeg_cmd = [
             "ffmpeg", "-y",
             "-stream_loop", "-1", "-i", raw_video,
             "-i", audio_file,
             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
-            "-c:v", "libx264", "-t", str(duration), "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-shortest", clip_file
+            "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+            "-t", str(duration), "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "96k", "-shortest", clip_file
         ]
         subprocess.run(ffmpeg_cmd, check=True)
         scene_clips.append(clip_file)
@@ -110,12 +160,15 @@ async def main():
     with open("concat_list.txt", "w") as f:
         for clip in scene_clips:
             f.write(f"file '{clip}'\n")
-            
+
     final_video = "final_short.mp4"
     subprocess.run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
         "-i", "concat_list.txt", "-c", "copy", final_video
     ], check=True)
+
+    size_mb = os.path.getsize(final_video) / (1024 * 1024)
+    print(f"حجم الفيديو النهائي: {size_mb:.1f} ميغابايت")
 
     print("4. جاري إرسال الفيديو والبيانات مباشرة إلى Make.com...")
     with open(final_video, "rb") as video_file:
@@ -129,6 +182,7 @@ async def main():
         res = requests.post(MAKE_WEBHOOK_URL, data=form_data, files=files, timeout=120)
         res.raise_for_status()
         print(f"تم الإرسال بنجاح تام! كود الاستجابة: {res.status_code}")
+
 
 if __name__ == "__main__":
     asyncio.run(main())
