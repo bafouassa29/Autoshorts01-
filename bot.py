@@ -25,7 +25,7 @@ for name, value in [
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # النموذج الأول هو الأساسي، والثاني احتياطي إذا استمر الفشل
-MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 # مواضيع متنوعة عن العقل البشري والطبيعة، يُختار منها موضوع عشوائي في كل تشغيل
 TOPICS = [
@@ -139,7 +139,7 @@ def generate_script(topic):
     prompt = prompt.replace("__TOPIC__", topic).replace("__FORMAT__", video_format)
     last_error = None
     for model in MODELS:
-        for attempt in range(4):
+        for attempt in range(5):
             try:
                 response = client.models.generate_content(
                     model=model,
@@ -162,7 +162,11 @@ def generate_script(topic):
                 return data
             except (errors.ServerError, errors.ClientError, ValueError, json.JSONDecodeError) as e:
                 last_error = e
-                wait = 10 * (attempt + 1)  # 10، 20، 30، 40 ثانية
+                # النموذج غير موجود أو غير متاح: لا فائدة من التكرار، ننتقل للنموذج التالي فوراً
+                if isinstance(e, errors.ClientError) and getattr(e, "code", None) == 404:
+                    print(f"{model}: النموذج غير متاح، سننتقل إلى النموذج التالي.")
+                    break
+                wait = 15 * (attempt + 1)  # 15، 30، 45، 60، 75 ثانية
                 print(f"{model}: خطأ ({e})، إعادة المحاولة بعد {wait} ثانية...")
                 time.sleep(wait)
     raise last_error
