@@ -225,6 +225,40 @@ def get_audio_duration(audio_file):
     return float(result.stdout.strip())
 
 
+MAX_UPLOAD_MB = 4.5  # حد Make.com للـ webhook هو 5 ميغابايت، نترك هامش أمان
+
+
+def shrink_to_limit(video_file, max_mb=MAX_UPLOAD_MB):
+    """إذا كان الفيديو أكبر من الحد، يعيد ترميزه بمعدل بت محسوب ليصبح أصغر من الحد."""
+    limit = max_mb * 1024 * 1024
+    if os.path.getsize(video_file) <= limit:
+        return video_file
+
+    duration = get_audio_duration(video_file)
+    audio_kbps = 64
+    total_kbps = (limit * 8 / duration) / 1000
+    video_kbps = int((total_kbps - audio_kbps) * 0.9)
+    out_file = "final_small.mp4"
+
+    for attempt in range(4):
+        video_kbps = max(video_kbps, 150)
+        print(f"الفيديو كبير، إعادة الترميز بمعدل {video_kbps} kbps (محاولة {attempt + 1})...")
+        subprocess.run([
+            "ffmpeg", "-y", "-i", video_file,
+            "-vf", "scale=720:1280",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", f"{video_kbps}k", "-maxrate", f"{int(video_kbps * 1.2)}k",
+            "-bufsize", f"{video_kbps * 2}k", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+            "-movflags", "+faststart", out_file
+        ], check=True)
+        if os.path.getsize(out_file) <= limit:
+            return out_file
+        video_kbps = int(video_kbps * 0.75)
+
+    raise RuntimeError("تعذر تصغير الفيديو إلى أقل من الحد المسموح في Make.com")
+
+
 async def main():
     history = load_history()
     topic, history = pick_topic(history)
@@ -269,11 +303,12 @@ async def main():
         "-i", "concat_list.txt", "-c", "copy", final_video
     ], check=True)
 
-    size_mb = os.path.getsize(final_video) / (1024 * 1024)
-    print(f"حجم الفيديو النهائي: {size_mb:.1f} ميغابايت")
+    upload_file = shrink_to_limit(final_video)
+    size_mb = os.path.getsize(upload_file) / (1024 * 1024)
+    print(f"حجم الفيديو النهائي: {size_mb:.2f} ميغابايت")
 
     print("4. جاري إرسال الفيديو والبيانات مباشرة إلى Make.com...")
-    with open(final_video, "rb") as video_file:
+    with open(upload_file, "rb") as video_file:
         files = {
             "video": ("final_short.mp4", video_file, "video/mp4")
         }
