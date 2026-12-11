@@ -86,13 +86,21 @@ HISTORY_FILE = "history.json"
 
 
 def load_history():
-    """يقرأ قائمة المواضيع المنشورة سابقاً (قائمة فارغة إذا لم يوجد الملف أو كان تالفاً)."""
+    """يقرأ سجل المواضيع واللقطات المنشورة سابقاً (ويدعم الصيغة القديمة: قائمة مواضيع فقط)."""
+    empty = {"topics": [], "videos": []}
     try:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
     except (FileNotFoundError, json.JSONDecodeError):
-        return []
+        return empty
+    if isinstance(data, list):
+        return {"topics": data, "videos": []}
+    if isinstance(data, dict):
+        return {
+            "topics": list(data.get("topics", [])),
+            "videos": list(data.get("videos", [])),
+        }
+    return empty
 
 
 def save_history(history):
@@ -102,10 +110,10 @@ def save_history(history):
 
 def pick_topic(history):
     """يختار موضوعاً لم يُنشر بعد؛ وإذا استُهلكت كل المواضيع تبدأ الدورة من جديد."""
-    remaining = [t for t in TOPICS if t not in history]
+    remaining = [t for t in TOPICS if t not in history["topics"]]
     if not remaining:
         print("انتهت كل المواضيع، سنبدأ دورة جديدة.")
-        history = []
+        history["topics"] = []
         remaining = list(TOPICS)
     return random.choice(remaining), history
 
@@ -120,14 +128,15 @@ def generate_script(topic):
     {
         "title": "عنوان جذاب مع هاشتاق #Shorts",
         "description": "وصف قصير للفيديو مع هاشتاقات مناسبة",
+        "fallback_query": "عبارة إنجليزية من كلمتين تصف الموضوع العام للفيديو بصرياً (مثل: human brain أو deep ocean أو forest trees)",
         "scenes": [
             {
                 "narration": "الجملة التي سيقرأها المعلق الصوتي في هذا المشهد (من 15 إلى 20 كلمة تقريباً، جملتان قصيرتان ومباشرتان)",
-                "search_query": "كلمة واحدة باللغة الإنجليزية فقط للبحث عن فيديو خلفية مناسب للمشهد (مثل: forest أو brain أو space أو ocean)"
+                "search_query": "عبارة بالإنجليزية من كلمتين إلى ثلاث كلمات تصف بدقة ما يمكن تصويره وعرضه على الشاشة في هذا المشهد (مثل: sleeping person bed أو neurons glowing أو forest sunlight أو ocean waves)؛ تجنب الكلمات المجردة مثل memory أو fear أو emotion، واختر شيئاً مرئياً وملموساً يعبّر عن معنى الجملة"
             }
         ]
     }
-    اجعل عدد المشاهد 6 مشاهد فقط، وكلمة البحث مختلفة في كل مشهد.
+    اجعل عدد المشاهد 6 مشاهد فقط، وعبارة البحث مختلفة تماماً في كل مشهد.
     شروط مهمة جداً لحقل narration (لأنه سيُقرأ بواسطة محرك صوتي):
     - اكتبه مشكولاً بالكامل بالحركات (فتحة وضمة وكسرة وسكون وشدة وتنوين) على كل كلمة، لضمان النطق الصحيح.
     - اكتب الأرقام بالحروف (مثل: "ثَلَاثُونَ") ولا تستخدم الأرقام ولا الرموز ولا الاختصارات.
@@ -178,40 +187,78 @@ async def generate_audio(text, output_file):
     await communicate.save(output_file)
 
 
-def download_pixabay_video(query, output_file):
-    base_url = "https://pixabay.com" + "/api/videos/"
+PIXABAY_URL = "https://pixabay.com" + "/api/videos/"
+
+
+def search_pixabay(query, per_page=20):
     params = {
         "key": PIXABAY_API_KEY,
         "q": query,
-        "per_page": 3
+        "per_page": per_page,
+        "video_type": "film",
+        "safesearch": "true",
     }
-    res = requests.get(base_url, params=params, timeout=30)
+    res = requests.get(PIXABAY_URL, params=params, timeout=30)
     res.raise_for_status()
-    hits = res.json().get("hits", [])
+    return res.json().get("hits", [])
 
-    if not hits:
-        params["q"] = "nature"
-        res = requests.get(base_url, params=params, timeout=30)
-        res.raise_for_status()
-        hits = res.json().get("hits", [])
 
-    if not hits:
-        raise RuntimeError(f"لا توجد نتائج في Pixabay للكلمة: {query}")
-
-    videos = hits[0]["videos"]
+def pick_video_url(videos):
     # نختار أصغر حجم مناسب لنحافظ على حجم الملف النهائي صغيراً
-    video_url = next(
+    return next(
         (videos[k]["url"] for k in ("small", "medium", "tiny", "large")
          if videos.get(k) and videos[k].get("url")),
         None,
     )
-    if not video_url:
-        raise RuntimeError(f"لا يوجد رابط فيديو صالح للكلمة: {query}")
 
-    vid_data = requests.get(video_url, timeout=60)
-    vid_data.raise_for_status()
-    with open(output_file, "wb") as f:
-        f.write(vid_data.content)
+
+def build_queries(query, fallback_query):
+    """قائمة عبارات البحث بالترتيب: الدقيقة أولاً ثم الأعم فالأعم."""
+    words = query.split()
+    queries = [query]
+    if len(words) > 2:
+        queries.append(" ".join(words[:2]))
+    if len(words) > 1:
+        queries.append(words[-1])
+    if fallback_query:
+        queries.append(fallback_query)
+    queries.append("nature")
+    unique = []
+    for q in queries:
+        if q and q not in unique:
+            unique.append(q)
+    return unique
+
+
+def download_pixabay_video(query, output_file, used_ids, history_ids, fallback_query=None):
+    """يحمّل لقطة مناسبة ويعيد رقمها. يتجنب اللقطات المستخدمة في هذا الفيديو وفي الفيديوهات السابقة."""
+    queries = build_queries(query, fallback_query)
+    cache = {}
+
+    # الجولة الأولى: نتجنب لقطات هذا الفيديو والفيديوهات السابقة
+    # الجولة الثانية (احتياط): نتجنب لقطات هذا الفيديو فقط
+    for avoid_history in (True, False):
+        for q in queries:
+            if q not in cache:
+                cache[q] = search_pixabay(q)
+            candidates = [
+                h for h in cache[q]
+                if h["id"] not in used_ids
+                and (not avoid_history or h["id"] not in history_ids)
+                and pick_video_url(h.get("videos", {}))
+            ]
+            if not candidates:
+                continue
+            chosen = random.choice(candidates[:10])
+            video_url = pick_video_url(chosen["videos"])
+            print(f"   لقطة من البحث: {q} (رقم {chosen['id']})")
+            vid_data = requests.get(video_url, timeout=60)
+            vid_data.raise_for_status()
+            with open(output_file, "wb") as f:
+                f.write(vid_data.content)
+            return chosen["id"]
+
+    raise RuntimeError(f"لا توجد لقطة مناسبة في Pixabay للعبارة: {query}")
 
 
 def get_audio_duration(audio_file):
@@ -266,6 +313,9 @@ async def main():
     data = generate_script(topic)
 
     scene_clips = []
+    used_ids = set()   # لقطات هذا الفيديو
+    used_list = []     # نفسها بالترتيب لحفظها في السجل
+    history_ids = set(history["videos"])
 
     for i, scene in enumerate(data["scenes"]):
         print(f"2. معالجة المشهد {i+1}: {scene['search_query']}...")
@@ -274,7 +324,12 @@ async def main():
         clip_file = f"clip_{i}.mp4"
 
         await generate_audio(scene["narration"], audio_file)
-        download_pixabay_video(scene["search_query"], raw_video)
+        video_id = download_pixabay_video(
+            scene["search_query"], raw_video, used_ids, history_ids,
+            data.get("fallback_query"),
+        )
+        used_ids.add(video_id)
+        used_list.append(video_id)
 
         duration = get_audio_duration(audio_file)
 
@@ -320,9 +375,10 @@ async def main():
         res.raise_for_status()
         print(f"تم الإرسال بنجاح تام! كود الاستجابة: {res.status_code}")
 
-    history.append(topic)
+    history["topics"].append(topic)
+    history["videos"] = (history["videos"] + used_list)[-300:]
     save_history(history)
-    print(f"تم حفظ الموضوع في السجل ({len(history)} من {len(TOPICS)}).")
+    print(f"تم حفظ الموضوع في السجل ({len(history['topics'])} من {len(TOPICS)}).")
 
 
 if __name__ == "__main__":
